@@ -99,6 +99,7 @@ import com.pirxhio.affirmity.ads.ResumedActivityTracker
 import com.pirxhio.affirmity.ads.findActivity
 import com.pirxhio.affirmity.data.resolveGuideGate
 import com.pirxhio.affirmity.data.resolvePreSurveyGuideGate
+import com.pirxhio.affirmity.meditation.ClockEvent
 import com.pirxhio.affirmity.meditation.SessionEndReason
 import com.pirxhio.affirmity.notifications.NotificationCanceller
 import com.pirxhio.affirmity.notifications.NotificationChannelSpec
@@ -132,6 +133,7 @@ import com.pirxhio.affirmity.ui.streak.DayRiskDialog
 import kotlinx.coroutines.flow.map
 import com.pirxhio.affirmity.ui.meditation.GuidedMeditationScreen
 import com.pirxhio.affirmity.ui.meditation.MeditationScreen
+import com.pirxhio.affirmity.ui.meditation.rememberFreeMeditationTimer
 import com.pirxhio.affirmity.ui.meditation.shouldShowMeditationBanner
 import com.pirxhio.affirmity.ui.meditation.catalog.expectedMillis
 import com.pirxhio.affirmity.ui.meditation.catalog.findMeditationCatalogEntry
@@ -739,8 +741,6 @@ fun AffirmityApp(
     var paywallSource by rememberSaveable { mutableStateOf<PaywallSource?>(null) }
     val context = LocalContext.current
     var guidedStreakRecorder by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
-    var freeStreakRecorder by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
-    var freeActivityCapture by remember { mutableStateOf<com.pirxhio.affirmity.data.MeditationActivityCapture?>(null) }
     var guidedActivityCapture by remember { mutableStateOf<com.pirxhio.affirmity.data.MeditationActivityCapture?>(null) }
     // Device-local by design: goals survive account changes and never enter AffirmityAppState's
     // DataSession/Firestore swap boundary.
@@ -1641,6 +1641,10 @@ fun AffirmityApp(
         return
     }
 
+    val freeTimer = rememberFreeMeditationTimer(
+        initialDurationSeconds = appState.meditationDurationSeconds.value ?: (15 * 60),
+    )
+
     NavigationSuiteScaffold(
         layoutType = if (chrome.showNavigation) {
             NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(currentWindowAdaptiveInfo())
@@ -1994,19 +1998,23 @@ fun AffirmityApp(
 
                 AppDestinations.MEDITAR -> MeditationScreen(
                     showBannerAd = shouldShowMeditationBanner(appState.entitlementTier.value),
-                    initialDurationSeconds = appState.meditationDurationSeconds.value ?: (15 * 60),
+                    freeTimer = freeTimer,
                     onDurationSelected = { seconds -> appState.recordMeditationDurationSelected(seconds) },
-                    onSessionStarted = { startMillis ->
-                        freeStreakRecorder = appState.captureMeditationCompletionRecorder()
-                        freeActivityCapture = appState.startMeditationActivity(com.pirxhio.affirmity.data.ActivityKind.FREE,
-                            null, context.getString(R.string.activity_free_timer), startMillis)
-                    },
-                    onActivityCompleted = { seconds, start, end, zone ->
-                        appState.completeMeditationActivity(freeActivityCapture, seconds, end, zone)
-                        freeStreakRecorder?.invoke(start, end)
-                    },
-                    onSessionCompleted = { durationSeconds, _ ->
-                        appState.logAnalyticsEvent(AnalyticsEvent.FreeTimerCompleted(durationSeconds))
+                    captureFreeTimerCompletion = { startMillis ->
+                        val recordStreak = appState.captureMeditationCompletionRecorder()
+                        val activity = appState.startMeditationActivity(
+                            com.pirxhio.affirmity.data.ActivityKind.FREE,
+                            null,
+                            context.getString(R.string.activity_free_timer),
+                            startMillis,
+                        )
+                        val complete: (ClockEvent.Completed) -> Unit = { event ->
+                            val seconds = event.activeElapsedMillis / 1000L
+                            appState.completeMeditationActivity(activity, seconds, event.endWallMillis, event.endZoneId)
+                            recordStreak(startMillis, event.endWallMillis)
+                            appState.logAnalyticsEvent(AnalyticsEvent.FreeTimerCompleted(seconds))
+                        }
+                        complete
                     },
                     entries = meditationCatalog(),
                     recentEntries = recentMeditationEntries,
