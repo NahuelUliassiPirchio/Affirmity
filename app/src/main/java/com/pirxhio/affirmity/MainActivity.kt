@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
@@ -98,6 +99,7 @@ import com.pirxhio.affirmity.ads.ResumedActivityTracker
 import com.pirxhio.affirmity.ads.findActivity
 import com.pirxhio.affirmity.data.resolveGuideGate
 import com.pirxhio.affirmity.data.resolvePreSurveyGuideGate
+import com.pirxhio.affirmity.meditation.ClockEvent
 import com.pirxhio.affirmity.meditation.SessionEndReason
 import com.pirxhio.affirmity.notifications.NotificationCanceller
 import com.pirxhio.affirmity.notifications.NotificationChannelSpec
@@ -131,6 +133,7 @@ import com.pirxhio.affirmity.ui.streak.DayRiskDialog
 import kotlinx.coroutines.flow.map
 import com.pirxhio.affirmity.ui.meditation.GuidedMeditationScreen
 import com.pirxhio.affirmity.ui.meditation.MeditationScreen
+import com.pirxhio.affirmity.ui.meditation.rememberFreeMeditationTimer
 import com.pirxhio.affirmity.ui.meditation.shouldShowMeditationBanner
 import com.pirxhio.affirmity.ui.meditation.catalog.expectedMillis
 import com.pirxhio.affirmity.ui.meditation.catalog.findMeditationCatalogEntry
@@ -738,14 +741,15 @@ fun AffirmityApp(
     var paywallSource by rememberSaveable { mutableStateOf<PaywallSource?>(null) }
     val context = LocalContext.current
     var guidedStreakRecorder by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
-    var freeStreakRecorder by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
-    var freeActivityCapture by remember { mutableStateOf<com.pirxhio.affirmity.data.MeditationActivityCapture?>(null) }
     var guidedActivityCapture by remember { mutableStateOf<com.pirxhio.affirmity.data.MeditationActivityCapture?>(null) }
     // Device-local by design: goals survive account changes and never enter AffirmityAppState's
     // DataSession/Firestore swap boundary.
     val userGoalsStore = remember(context) { UserGoalsPreferences(context.applicationContext) }
     // Goals feed the one-time initial theme selection derived when the survey completes.
     val appState = rememberAffirmityAppState(userGoalsStore)
+    // TTFD marker: Activity.reportFullyDrawn() fires once, when the first surface (onboarding, or
+    // home with real feed + streak data) is ready. See isHomeFullyDrawn.
+    ReportDrawnWhen { appState.isFullyDrawn.value }
     // Launch-time UMP consent (outside the feed, fire-and-forget, once per process): without it
     // canRequestAds() stays false on a fresh install and the round interstitial never loads.
     // Re-preloads once consent is available; the entitlement-keyed preload effect below covers
@@ -812,19 +816,9 @@ fun AffirmityApp(
             meditationCueSoundEnabled = enabled
         }
     }
-    // Pre-launch audit item #5's "recent meditations" shelf. Same device-local posture as
-    // meditationCueSoundEnabled above -- deliberately kept out of AffirmityAppState/DataSession.
-    // Ids that no longer resolve to a catalog entry (e.g. removed in a later version) are silently
-    // dropped here rather than surfacing a broken card.
-    var recentMeditationIds by remember { mutableStateOf<List<String>>(emptyList()) }
-    LaunchedEffect(meditationTrackerPreferences) {
-        meditationTrackerPreferences.observeRecentMeditationIds().collect { ids ->
-            recentMeditationIds = ids
-        }
-    }
-    val recentMeditationEntries = remember(recentMeditationIds) {
-        recentMeditationIds.mapNotNull { id -> findMeditationCatalogEntry(id) }
-    }
+    // Pre-launch audit item #5's "recent meditations" shelf now lives in AffirmityAppState so it
+    // starts collecting at construction time rather than after first composition.
+    val recentMeditationEntries = appState.recentMeditationEntries.value
 
     // Shared upgrade-CTA routing (design.md D7): signed-out taps route to sign-in, never straight
     // to the paywall -- used by both the group selector sheet's per-row CTA and any other entry
@@ -1647,6 +1641,10 @@ fun AffirmityApp(
         return
     }
 
+    val freeTimer = rememberFreeMeditationTimer(
+        initialDurationSeconds = appState.meditationDurationSeconds.value ?: (15 * 60),
+    )
+
     NavigationSuiteScaffold(
         layoutType = if (chrome.showNavigation) {
             NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(currentWindowAdaptiveInfo())
@@ -2000,19 +1998,23 @@ fun AffirmityApp(
 
                 AppDestinations.MEDITAR -> MeditationScreen(
                     showBannerAd = shouldShowMeditationBanner(appState.entitlementTier.value),
-                    initialDurationSeconds = appState.meditationDurationSeconds.value ?: (15 * 60),
+                    freeTimer = freeTimer,
                     onDurationSelected = { seconds -> appState.recordMeditationDurationSelected(seconds) },
-                    onSessionStarted = { startMillis ->
-                        freeStreakRecorder = appState.captureMeditationCompletionRecorder()
-                        freeActivityCapture = appState.startMeditationActivity(com.pirxhio.affirmity.data.ActivityKind.FREE,
-                            null, context.getString(R.string.activity_free_timer), startMillis)
-                    },
-                    onActivityCompleted = { seconds, start, end, zone ->
-                        appState.completeMeditationActivity(freeActivityCapture, seconds, end, zone)
-                        freeStreakRecorder?.invoke(start, end)
-                    },
-                    onSessionCompleted = { durationSeconds, _ ->
-                        appState.logAnalyticsEvent(AnalyticsEvent.FreeTimerCompleted(durationSeconds))
+                    captureFreeTimerCompletion = { startMillis ->
+                        val recordStreak = appState.captureMeditationCompletionRecorder()
+                        val activity = appState.startMeditationActivity(
+                            com.pirxhio.affirmity.data.ActivityKind.FREE,
+                            null,
+                            context.getString(R.string.activity_free_timer),
+                            startMillis,
+                        )
+                        val complete: (ClockEvent.Completed) -> Unit = { event ->
+                            val seconds = event.activeElapsedMillis / 1000L
+                            appState.completeMeditationActivity(activity, seconds, event.endWallMillis, event.endZoneId)
+                            recordStreak(startMillis, event.endWallMillis)
+                            appState.logAnalyticsEvent(AnalyticsEvent.FreeTimerCompleted(seconds))
+                        }
+                        complete
                     },
                     entries = meditationCatalog(),
                     recentEntries = recentMeditationEntries,

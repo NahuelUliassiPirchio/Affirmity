@@ -1,6 +1,5 @@
 package com.pirxhio.affirmity.ui.meditation
 
-import android.media.MediaPlayer
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,20 +40,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -72,9 +66,7 @@ import com.pirxhio.affirmity.analytics.AnalyticsContentType
 import com.pirxhio.affirmity.analytics.AnalyticsEvent
 import com.pirxhio.affirmity.analytics.AnalyticsId
 import com.pirxhio.affirmity.analytics.provenance
-import com.pirxhio.affirmity.data.DayClock
 import com.pirxhio.affirmity.meditation.ClockEvent
-import com.pirxhio.affirmity.meditation.RealSessionClock
 import com.pirxhio.affirmity.ui.groups.GroupBadge
 import com.pirxhio.affirmity.ui.meditation.catalog.MeditationCatalogEntry
 import com.pirxhio.affirmity.ui.meditation.catalog.deriveMeditationBadge
@@ -161,17 +153,11 @@ private data class AdUnlockRequest(val entry: MeditationCatalogEntry, val policy
 private data class PrimerRequest(val entry: MeditationCatalogEntry, val decision: AccessDecision)
 
 @Composable
-fun MeditationScreen(
-    initialDurationSeconds: Int = 15 * 60,
+internal fun MeditationScreen(
+    freeTimer: FreeMeditationTimer,
     onDurationSelected: (Int) -> Unit,
-    /** D7: the free timer already knows its own [durationSeconds] -- it simply passes it, kept
-     *  structurally distinct from the catalog `meditation_completed` event (REQ-5.2).
-     *  [startWallMillis] is the wall-clock instant Start was pressed, for day-of-completion
-     *  attribution across a local-midnight crossing (see [DayClock.attributedEpochDay]). */
-    onSessionCompleted: (durationSeconds: Long, startWallMillis: Long) -> Unit,
+    captureFreeTimerCompletion: (startMillis: Long) -> (ClockEvent.Completed) -> Unit,
     entries: List<MeditationCatalogEntry>,
-    onSessionStarted: (startWallMillis: Long) -> Unit = {},
-    onActivityCompleted: (activeSeconds: Long, startMillis: Long, endMillis: Long, zoneId: String) -> Unit = { _, _, _, _ -> },
     /** Pre-launch audit item #5's "recent meditations" shelf -- already resolved and ordered
      *  most-recent-first by the caller (see [com.pirxhio.affirmity.data.local.TrackerPreferences.
      *  observeRecentMeditationIds]); this screen does no lookup or sorting of its own. */
@@ -189,59 +175,10 @@ fun MeditationScreen(
      *  once a free session has been started. */
     showBannerAd: Boolean = false,
 ) {
-    var durationSeconds by remember { mutableIntStateOf(initialDurationSeconds) }
-    var secondsRemaining by remember { mutableIntStateOf(initialDurationSeconds) }
-    var isRunning by remember { mutableStateOf(false) }
-    // Tracks first-start vs. resume-from-pause, since RealSessionClock.start() resets the
-    // accumulated elapsed time while resume() continues it.
-    var hasStarted by remember { mutableStateOf(false) }
-    // Wall-clock instant of the first Start press, for DayClock.attributedEpochDay -- not touched
-    // on resume, only on a fresh start (mirrors hasStarted).
-    var sessionStartWallMillis by remember { mutableStateOf<Long?>(null) }
-
-    val context = LocalContext.current
-    val gongPlayer = remember { MediaPlayer.create(context, R.raw.meditation_gong) }
-    DisposableEffect(Unit) {
-        // Not released outright: a streak-healer grant can replace the whole UI right after
-        // completion, and releasing here would cut the gong that was just started.
-        onDispose { releaseAfterPlayback(gongPlayer.asReleasablePlayer()) }
-    }
-
-    val scope = rememberCoroutineScope()
-    val clock = remember { RealSessionClock(scope = scope, timeSource = AndroidMonotonicTimeSource) }
-
-    // Pick up the asynchronously hydrated DataStore value only while no session is active. Once
-    // Start has been pressed, the duration and all state tied to this clock must remain one
-    // coherent session, including while paused.
-    LaunchedEffect(initialDurationSeconds) {
-        if (!hasStarted) {
-            durationSeconds = initialDurationSeconds
-            secondsRemaining = initialDurationSeconds
-        }
-    }
-
-    // Timestamp-based, not tick-counted: while the phone is locked, Android throttles this
-    // coroutine's scheduling (Doze, no wake lock held), so a "delay(1000); secondsRemaining -= 1"
-    // loop only counts the iterations that actually got to run and drifts behind real time.
-    // RealSessionClock instead recomputes remainingMillis from elapsedRealtime() on every tick, so
-    // it's always correct the moment ticking resumes, no matter how long it was stalled.
-    LaunchedEffect(Unit) {
-        clock.events.collect { event ->
-            when (event) {
-                is ClockEvent.Tick -> event.remainingMillis?.let { secondsRemaining = (it / 1000L).toInt() }
-                is ClockEvent.Completed -> {
-                    isRunning = false
-                    hasStarted = false
-                    gongPlayer.seekTo(0)
-                    gongPlayer.start()
-                    secondsRemaining = durationSeconds
-                    val start = sessionStartWallMillis ?: event.endWallMillis
-                    onActivityCompleted(event.activeElapsedMillis / 1000L, start, event.endWallMillis, event.endZoneId)
-                    onSessionCompleted(event.activeElapsedMillis / 1000L, start)
-                }
-            }
-        }
-    }
+    val durationSeconds = freeTimer.durationSeconds
+    val secondsRemaining = freeTimer.secondsRemaining
+    val isRunning = freeTimer.isRunning
+    val hasStarted = freeTimer.hasStarted
 
     val totalSeconds = durationSeconds.coerceAtLeast(1)
     val progress = 1f - (secondsRemaining.toFloat() / totalSeconds)
@@ -314,22 +251,7 @@ fun MeditationScreen(
                             modifier = Modifier.padding(bottom = 24.dp)
                         )
                         IconButton(
-                            onClick = {
-                                if (isRunning) {
-                                    clock.pause()
-                                    isRunning = false
-                                } else {
-                                    if (hasStarted) {
-                                        clock.resume()
-                                    } else {
-                                        clock.start(durationSeconds * 1000L)
-                                        sessionStartWallMillis = System.currentTimeMillis()
-                                        onSessionStarted(requireNotNull(sessionStartWallMillis))
-                                    }
-                                    hasStarted = true
-                                    isRunning = true
-                                }
-                            },
+                            onClick = { freeTimer.toggle(captureFreeTimerCompletion) },
                             modifier = Modifier
                                 .size(64.dp)
                                 .background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
@@ -361,11 +283,9 @@ fun MeditationScreen(
                             // Round to the nearest step, not floor: truncating toInt() always rounds
                             // down, so a value like 6:00 could only ever be reached from below, never
                             // from a finger landing anywhere in its upper half.
-                            durationSeconds = (it / STEP_SECONDS).roundToInt() * STEP_SECONDS
-                            secondsRemaining = durationSeconds
-                            hasStarted = false
+                            freeTimer.selectDuration((it / STEP_SECONDS).roundToInt() * STEP_SECONDS)
                         },
-                        onValueChangeFinished = { onDurationSelected(durationSeconds) },
+                        onValueChangeFinished = { onDurationSelected(freeTimer.durationSeconds) },
                         valueRange = MIN_DURATION_SECONDS.toFloat()..MAX_DURATION_SECONDS.toFloat(),
                         // one stop every 30s between the bounds, exclusive of both ends
                         steps = (MAX_DURATION_SECONDS - MIN_DURATION_SECONDS) / STEP_SECONDS - 1,
